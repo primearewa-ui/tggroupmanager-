@@ -4,12 +4,12 @@ A Python/FastAPI Telegram bot starter with nested menus, free member verificatio
 
 ## Included in this starter
 
-- `/start`, `/menu`, `/help`, `/setup`, `/premium`, `/admin`, `/stats`, `/users`, `/groups`, `/broadcast`
+- `/start`, `/menu`, `/help`, `/setup`, `/premium`, `/groupid`, `/referral`, `/admin`, `/stats`, `/users`, `/groups`, `/broadcast`
 - Nested category menus to keep the interface compact
 - Free welcome messages, member verification, basic anti-spam, rules, and link filtering
 - Premium-gated feature toggles
 - Telegram Stars monthly subscription invoice flow (XTR)
-- Owner-only broadcast and premium grant/revoke commands
+- Owner-only broadcast, personal Premium gifts, group Premium grants/revocation, and payment records
 - Bot name, descriptions, short description, and command menu configured through Bot API on startup and `/setup`
 - Supabase-backed persistence
 
@@ -101,6 +101,29 @@ Telegram Stars are used for digital features sold inside Telegram. The sample in
 
 Stars prices are controlled by `PRO_STARS` and `BUSINESS_STARS`. The sample defaults are 250 and 500 Stars per month; change them after validating your pricing.
 
+## GROUPGUARD update notes (December 2026)
+
+- Fixed the mismatch between personal gifts and group subscriptions. `/giftpremium USER_ID DAYS` now writes a personal entitlement; `/grantpremium GROUP_ID DAYS` writes a group entitlement. Premium checks now recognise either the group's paid plan or the acting administrator's personal gift.
+- Added `/groupid` for groups. It returns the numeric group ID and the exact owner grant command.
+- Added `/referral` and referral start-link attribution. This currently tracks referred bot starts only; it does not promise or automatically issue rewards.
+- Improved Stars checkout errors so the bot returns Telegram's actual invoice error. Pre-checkout validates the XTR currency and configured Stars amount before accepting payment.
+- Successful Stars payments are written to the subscription record and a `payment:` ledger entry in the existing `app_data` table. If subscription persistence fails after Telegram confirms payment, the owner is alerted.
+- Added payment and gifted-user counts to owner subscription reporting.
+
+### Updating an already deployed Vercel project
+
+1. Keep the same Supabase project and existing `app_data` table. **Do not delete or recreate the table.** This release stores new record types in the existing key/value table, so no destructive SQL migration is required.
+2. Replace the deployed project files with the files in this ZIP, preserving your current Vercel project settings and environment variables.
+3. Confirm these variables exist in Vercel: `BOT_TOKEN`, `OWNER_ID` (your numeric Telegram ID), `WEBHOOK_SECRET`, `BOT_USERNAME`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `PRO_STARS`, and `BUSINESS_STARS`.
+4. Redeploy. Keep the existing Telegram webhook URL and secret; this update does not change `/webhook`.
+5. In Telegram, privately send `/start` to the bot. Then use `/setup` as the owner.
+6. In a test group, add the bot, promote it to administrator with delete/restrict permissions, then run `/setup` and `/groupid`.
+7. To gift a person, run privately: `/giftpremium USER_ID 30`. The recipient must have started the bot privately to receive the notification; the entitlement is saved even if Telegram cannot deliver the message.
+8. To gift a group, copy its `/groupid` result and run privately: `/grantpremium GROUP_ID 30`.
+9. To test a real Stars purchase, the purchasing group admin must first privately send `/start` to the bot. Return to the group, open Premium Plans, and press Subscribe. Verify the successful payment message and then press Check subscription.
+
+**Important payment note:** the bot uses Telegram Stars (`XTR`) and the configured values `PRO_STARS` / `BUSINESS_STARS`. Set those to the actual prices you intend to charge before public launch. A successful Telegram payment and a saved Supabase subscription are both required; monitor `/admin` → Subscriptions and `/stats` after test purchases. This code cannot guarantee payment settlement or production reliability without live tests.
+
 ## Current limitations to address before scaling
 
 - Add a dedicated subscription/payment ledger and reliable reconciliation.
@@ -110,4 +133,4 @@ Stars prices are controlled by `PRO_STARS` and `BUSINESS_STARS`. The sample defa
 - Add configurable welcome/rules/blocked-word editors inside the bot.
 - Add admin-role checks for every group configuration callback.
 - Add comprehensive tests, monitoring, backups, and privacy controls.
-- The sample uses a simple rate-history record for spam detection; tune it for production load.
+- The sample uses a simple rate-history record for spam detection; tune it for production load. Referral attribution is basic and does not yet provide automated rewards. Telegram animated/custom emoji require Telegram custom-emoji IDs and suitable account/chat support; normal Unicode emoji in messages are not animated.
