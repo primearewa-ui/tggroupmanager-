@@ -2,7 +2,6 @@ import os
 import json
 import time
 import logging
-import random
 import re
 from typing import Any
 from fastapi import FastAPI, Request, HTTPException
@@ -48,10 +47,11 @@ FREE_DEFAULTS = {
     "keyword_filter": False,
     "raid_protection": False,
     "auto_reply": False,
+    "motion_effects": False,
 }
 PREMIUM_FEATURES = {
     "auto_mute", "scheduled_posts", "advanced_analytics",
-    "custom_welcome", "keyword_filter", "raid_protection", "auto_reply"
+    "custom_welcome", "keyword_filter", "raid_protection", "auto_reply", "motion_effects"
 }
 FEATURE_LABELS = {
     "welcome": "Welcome messages",
@@ -67,6 +67,7 @@ FEATURE_LABELS = {
     "keyword_filter": "Keyword filter",
     "raid_protection": "Raid protection",
     "auto_reply": "Automatic replies",
+    "motion_effects": "GROUPGUARD Motion Effects ✨",
 }
 
 async def tg(method: str, data: dict | None = None):
@@ -116,7 +117,7 @@ async def db_set(key: str, value: Any):
             r = await client.post(
                 f"{SUPABASE_URL}/rest/v1/app_data?on_conflict=key",
                 headers=headers,
-                json={"key": key, "value": value, "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())},
+                json={"key": key, "value": value, "updated_at": "now()"},
             )
             r.raise_for_status()
         return True
@@ -128,6 +129,7 @@ def user_key(user_id): return f"user:{user_id}"
 def group_key(chat_id): return f"group:{chat_id}"
 def sub_key(chat_id): return f"sub:{chat_id}"
 def user_sub_key(user_id): return f"user_sub:{user_id}"
+def payment_key(charge_id): return f"payment:{charge_id}"
 def pending_key(user_id): return f"pending:{user_id}"
 
 async def remember_user(user):
@@ -136,7 +138,7 @@ async def remember_user(user):
     old = await db_get(key, {})
     old.update({
         "id": user["id"], "first_name": user.get("first_name", ""),
-        "username": user.get("username", ""), "last_seen": int(time.time())
+        "username": user.get("username", ""), "last_seen": int(time.time()), "first_seen": old.get("first_seen", int(time.time()))
     })
     await db_set(key, old)
 
@@ -145,7 +147,7 @@ async def remember_group(chat):
     key = group_key(chat["id"])
     old = await db_get(key, {})
     old.update({"id": chat["id"], "title": chat.get("title", ""),
-                "type": chat.get("type"), "last_seen": int(time.time())})
+                "type": chat.get("type"), "last_seen": int(time.time()), "first_seen": old.get("first_seen", int(time.time()))})
     await db_set(key, old)
 
 async def group_settings(chat_id):
@@ -157,19 +159,22 @@ async def group_settings(chat_id):
 async def save_settings(chat_id, settings):
     return await db_set(f"settings:{chat_id}", settings)
 
-def subscription_active(sub):
-    return bool(sub and sub.get("active") and (sub.get("expires_at", 0) == 0 or sub.get("expires_at", 0) > time.time()))
+def entitlement_active(record):
+    return bool(record and record.get("active") and
+                (record.get("expires_at", 0) == 0 or record.get("expires_at", 0) > time.time()))
+
+async def is_user_premium(user_id):
+    return entitlement_active(await db_get(user_sub_key(user_id), {}))
 
 async def is_premium(chat_id, user_id=None):
-    # A paid group subscription belongs to the group. A gifted user subscription
-    # belongs to that Telegram user and can unlock features in groups they manage.
-    group_sub = await db_get(sub_key(chat_id), {})
-    if subscription_active(group_sub):
+    """A group is covered by its own subscription or an admin's claimed user gift."""
+    if entitlement_active(await db_get(sub_key(chat_id), {})):
         return True
-    if user_id is not None:
-        gifted = await db_get(user_sub_key(user_id), {})
-        return subscription_active(gifted)
-    return False
+    settings = await db_get(f"settings:{chat_id}", {})
+    sponsor = (settings or {}).get("premium_sponsor_user_id")
+    if sponsor and await is_user_premium(sponsor):
+        return True
+    return bool(user_id and await is_user_premium(user_id))
 
 async def user_is_owner(user_id):
     return OWNER_ID != 0 and int(user_id) == OWNER_ID
@@ -215,7 +220,7 @@ def main_menu(owner=False):
 def category_menu(category, settings):
     categories = {
         "protection": ["antispam", "link_filter", "auto_mute", "keyword_filter", "raid_protection"],
-        "welcome": ["welcome", "verification", "custom_welcome", "service_cleanup"],
+        "welcome": ["welcome", "verification", "custom_welcome", "motion_effects", "service_cleanup"],
         "tools": ["rules", "scheduled_posts", "auto_reply"],
         "analytics": ["advanced_analytics"],
         "personalise": ["custom_welcome"],
@@ -269,9 +274,10 @@ async def set_profile():
         {"command": "premium", "description": "Explore premium plans"},
         {"command": "admin", "description": "Open owner control center"},
         {"command": "rules", "description": "Show group rules"},
-        {"command": "id", "description": "Show this chat and user ID"},
-        {"command": "groupid", "description": "Show this group ID"},
-        {"command": "referral", "description": "View your referral link and stats"},
+        {"command": "id", "description": "Show this chat ID"},
+        {"command": "motion", "description": "Enable or disable Premium animations"},
+        {"command": "setmotion", "description": "Set animation by replying to a GIF or sticker"},
+        {"command": "clearmotion", "description": "Remove the group animation"},
     ]
     await tg("setMyCommands", {"commands": commands})
     await tg("setChatMenuButton", {"menu_button": {"type": "commands"}})
@@ -299,25 +305,24 @@ async def owner_panel(chat_id, message_id=None):
     text = (
         "👑 <b>GROUPGUARD OWNER CONTROL CENTER</b>\n"
         "<i>Private business administration</i>\n\n"
-        "📈 Monitor users, groups and subscriptions.\n"
+        "📈 Track audience growth, paying groups and Stars income.\n"
         "📣 Broadcast announcements.\n"
-        "🎁 Gift or revoke premium access.\n"
-        "🧰 Manage bot configuration and safety.\n\n"
+        "🎁 Gift Premium to a user or activate it for a group.\n"
+        "🧰 Review payments, renewals and bot activity.\n\n"
         "<b>Owner commands</b>\n"
-        "<code>/stats</code> — business overview\n"
-        "<code>/broadcast</code> — start a broadcast\n"
-        "<code>/giftpremium USER_ID DAYS</code> — gift a user\n"
-        "<code>/grantpremium GROUP_ID DAYS</code> — grant group premium\n"
-        "<code>/revoke GROUP_ID</code> — revoke group premium\n"
-        "<code>/groupid</code> — show a group's ID\n"
-        "<code>/users</code> — registered users\n"
-        "<code>/groups</code> — registered groups\n"
-        "<code>/setup</code> — setup wizard"
+        "<code>/stats</code> — revenue and growth overview\n"
+        "<code>/giftpremium USER_ID DAYS</code> — gift a person\n"
+        "<code>/grantpremium GROUP_ID DAYS</code> — gift a group\n"
+        "<code>/claimpremium</code> — link your user gift to a group\n"
+        "<code>/revokeuser USER_ID</code> — revoke user gift\n"
+        "<code>/revokegroup GROUP_ID</code> — revoke group access\n"
+        "<code>/broadcast</code> — send an announcement\n"
+        "<code>/users</code> / <code>/groups</code> — directories"
     )
     keyboard = [
-        [btn("📊 Statistics", "admin:stats"), btn("📣 Broadcast", "admin:broadcast")],
+        [btn("📊 Business Dashboard", "admin:stats"), btn("💰 Revenue & Payments", "admin:subs")],
         [btn("🎁 Gift Premium", "admin:gift"), btn("👥 Users & Groups", "admin:directory")],
-        [btn("👑 Subscriptions", "admin:subs"), btn("⚙️ Bot Setup", "admin:setup")],
+        [btn("📣 Broadcast", "admin:broadcast"), btn("⚙️ Bot Setup", "admin:setup")],
         [btn("⬅️ Main menu", "menu:home")]
     ]
     if message_id: return await edit(chat_id, message_id, text, keyboard)
@@ -343,86 +348,6 @@ async def send_broadcast_prompt(chat_id, user_id):
     await db_set(pending_key(user_id), {"action": "broadcast", "created": int(time.time())})
     await send(chat_id, "📣 <b>BROADCAST COMPOSER</b>\n\nSend the announcement text now. I'll preview it before delivery.\n\nSend /cancel to stop.")
 
-HINTS = {"custom_welcome": "/setwelcome Hello {name}!", "keyword_filter": "/block word",
-         "auto_reply": "/reply price = Our price list is pinned", "scheduled_posts": "/schedule 60 Your message",
-         "advanced_analytics": "/analytics", "raid_protection": "Works automatically", "auto_mute": "Works with anti-spam"}
-COMMAND_FEATURE = {"/setwelcome": "custom_welcome", "/block": "keyword_filter", "/unblock": "keyword_filter",
-                   "/reply": "auto_reply", "/schedule": "scheduled_posts", "/analytics": "advanced_analytics"}
-
-async def tap_effect(cb):
-    # Every second button tap in private chat gets an animated effect
-    chat = cb.get("message", {}).get("chat", {})
-    if chat.get("type") != "private": return
-    key = f"clicks:{cb['from']['id']}"
-    count = (await db_get(key, {})).get("n", 0) + 1
-    await db_set(key, {"n": count})
-    if count % 2 == 0:
-        effect = random.choice(["5046509860389126442", "5104841245755180586", "5159385139981059251", "5107584321108051014"])
-        await send(chat["id"], "✨👑 <b>Premium experience</b>", message_effect_id=effect)
-
-async def group_command(chat_id, user_id, command, rest, anonymous):
-    member = {} if anonymous else await tg("getChatMember", {"chat_id": chat_id, "user_id": user_id})
-    if not anonymous and member.get("result", {}).get("status") not in ("creator", "administrator"):
-        await send(chat_id, "Only a group admin can use this command."); return
-    settings = await group_settings(chat_id)
-    if command == "/setrules":
-        if not rest: await send(chat_id, "Use: <code>/setrules Your rules</code>"); return
-        settings["rules_text"] = rest[:2000]
-        await save_settings(chat_id, settings)
-        await send(chat_id, "✅ Rules saved."); return
-    feature = COMMAND_FEATURE[command]
-    owner_id = None if anonymous else user_id
-    if not await is_premium(chat_id, owner_id):
-        owner_id = settings.get("premium_owner_id")
-        if not await is_premium(chat_id, owner_id):
-            await send(chat_id, "👑 This is a Premium feature. Use /premium to upgrade."); return
-    if owner_id: settings["premium_owner_id"] = owner_id
-    if command == "/analytics":
-        stats = await db_get(f"stats:{chat_id}", {})
-        settings["advanced_analytics"] = True
-        await save_settings(chat_id, settings)
-        await send(chat_id, f"📊 <b>GROUP ANALYTICS</b>\n\n💬 Messages: {stats.get('messages', 0)}\n👋 Joins: {stats.get('joins', 0)}\n"
-                            f"🛡️ Removed: {stats.get('removed', 0)}\n\nCounted while analytics is on."); return
-    if not rest:
-        await send(chat_id, f"Use: <code>{escape_html(HINTS[feature])}</code>"); return
-    if command == "/setwelcome":
-        settings["welcome_text"] = rest[:1000]; settings["welcome"] = True
-    elif command in ("/block", "/unblock"):
-        words = set(settings.get("blocked_words", []))
-        words.add(rest.lower()) if command == "/block" else words.discard(rest.lower())
-        settings["blocked_words"] = sorted(words)[:200]
-    elif command == "/reply":
-        trigger, _, answer = rest.partition("=")
-        if not trigger.strip() or not answer.strip():
-            await send(chat_id, f"Use: <code>{escape_html(HINTS[feature])}</code>"); return
-        replies = settings.get("auto_replies", {})
-        replies[trigger.strip().lower()] = answer.strip()[:1000]
-        settings["auto_replies"] = replies
-    elif command == "/schedule":
-        minutes, _, body = rest.partition(" ")
-        if not minutes.isdigit() or not body.strip():
-            await send(chat_id, f"Use: <code>{escape_html(HINTS[feature])}</code>"); return
-        posts = await db_get(f"posts:{chat_id}", [])
-        posts.append({"at": int(time.time()) + int(minutes) * 60, "text": body.strip()[:2000]})
-        await db_set(f"posts:{chat_id}", posts[-20:])
-    settings[feature] = True
-    await save_settings(chat_id, settings)
-    await send(chat_id, "✅ Saved and switched on.")
-
-async def post_due(chat_id):
-    # No timer on serverless hosting: due posts go out with the next group activity
-    posts = await db_get(f"posts:{chat_id}", [])
-    due = [p for p in posts if p["at"] <= time.time()]
-    if due:
-        await db_set(f"posts:{chat_id}", [p for p in posts if p not in due])
-        for p in due: await send(chat_id, "📌 " + escape_html(p["text"]))
-
-async def count_stat(chat_id, settings, name):
-    if settings.get("advanced_analytics") and await is_premium(chat_id, settings.get("premium_owner_id")):
-        stats = await db_get(f"stats:{chat_id}", {})
-        stats[name] = stats.get(name, 0) + 1
-        await db_set(f"stats:{chat_id}", stats)
-
 async def handle_message(message):
     chat = message.get("chat", {})
     user = message.get("from", {})
@@ -431,10 +356,7 @@ async def handle_message(message):
     text = message.get("text", "") or ""
     if user_id: await remember_user(user)
     if chat.get("type") in ("group", "supergroup"): await remember_group(chat)
-    in_group = chat.get("type") in ("group", "supergroup")
-    if in_group: await post_due(chat_id)
     if not text:
-        if in_group and not message.get("successful_payment"): await moderate_message(message)
         return
 
     pending = await db_get(pending_key(user_id), {}) if user_id else {}
@@ -455,16 +377,6 @@ async def handle_message(message):
     command = text.split()[0].split("@")[0].lower()
     args = text.split()[1:]
     if command in ("/start", "/menu"):
-        if command == "/start" and chat.get("type") == "private" and args and args[0].startswith("ref_"):
-            try:
-                inviter = int(args[0][4:])
-                if inviter != user_id:
-                    refs = await db_get(f"referrals:{inviter}", [])
-                    if user_id not in refs:
-                        refs.append(user_id)
-                        await db_set(f"referrals:{inviter}", refs[-5000:])
-            except (ValueError, TypeError):
-                pass
         await send_home(chat_id, user)
     elif command == "/help":
         await send(chat_id,
@@ -475,18 +387,53 @@ async def handle_message(message):
             [[btn("💬 Support", url=SUPPORT_URL), btn("⬅️ Menu", "menu:home")]])
     elif command == "/premium":
         await premium_menu(chat_id)
-    elif command in ("/id", "/groupid"):
-        if command == "/groupid" and chat.get("type") not in ("group", "supergroup"):
-            await send(chat_id, "Use /groupid inside the group whose ID you need.")
-        elif command == "/groupid":
-            await remember_group(chat)
-            await send(chat_id, f"🆔 <b>GROUP ID</b>\n<code>{chat_id}</code>\n\nOwner: use <code>/grantpremium {chat_id} DAYS</code> to gift this group Premium.")
-        else:
-            await send(chat_id, f"🆔 Chat ID: <code>{chat_id}</code>\nUser ID: <code>{user_id}</code>")
-    elif command == "/referral":
-        link = f"https://t.me/{BOT_USERNAME}?start=ref_{user_id}"
-        stats = await db_get(f"referrals:{user_id}", [])
-        await send(chat_id, f"🎉 <b>YOUR INVITE LINK</b>\n\n<code>{link}</code>\n\nSuccessful referrals: <b>{len(stats)}</b>\n\nInvite friends to discover GROUPGUARD. Rewards will be announced when the referral programme launches.", [[btn("📤 Share invite", url=f"https://t.me/share/url?url={link}&text=Try%20GROUPGUARD%20for%20your%20Telegram%20community!")]])
+    elif command == "/id":
+        await send(chat_id, f"🆔 Chat ID: <code>{chat_id}</code>\nUser ID: <code>{user_id}</code>")
+    elif command == "/motion":
+        if chat.get("type") not in ("group", "supergroup"):
+            await send(chat_id, "Run /motion inside the group you want to configure."); return
+        member = await tg("getChatMember", {"chat_id": chat_id, "user_id": user_id})
+        if not member.get("ok") or member["result"].get("status") not in ("creator", "administrator"):
+            await send(chat_id, "Only group admins can change Motion Effects."); return
+        if not await is_premium(chat_id, user_id):
+            await send(chat_id, "✨ <b>GROUPGUARD Motion Effects</b> is a Premium feature. Upgrade the group to use animated welcome and verification media.", [[btn("👑 View Premium", "menu:premium")]]); return
+        settings = await group_settings(chat_id)
+        if args and args[0].lower() in ("on", "off"):
+            settings["motion_effects"] = args[0].lower() == "on"
+            await save_settings(chat_id, settings)
+        state = "ON 🟢" if settings.get("motion_effects") else "OFF ⚫"
+        await send(chat_id, f"✨ <b>GROUPGUARD Motion Effects</b>\nStatus: <b>{state}</b>\n\nUse /motion on or /motion off. To set a GIF or animated sticker, reply to it with /setmotion. Use /clearmotion to remove it.")
+    elif command == "/setmotion":
+        if chat.get("type") not in ("group", "supergroup") or not message.get("reply_to_message"):
+            await send(chat_id, "Reply to a GIF or animated sticker with /setmotion."); return
+        member = await tg("getChatMember", {"chat_id": chat_id, "user_id": user_id})
+        if not member.get("ok") or member["result"].get("status") not in ("creator", "administrator"):
+            await send(chat_id, "Only group admins can set the group animation."); return
+        if not await is_premium(chat_id, user_id):
+            await send(chat_id, "👑 Setting a custom animation requires Premium.", [[btn("View Premium", "menu:premium")]]); return
+        source = message["reply_to_message"]
+        media = None
+        if source.get("animation"):
+            media = {"type": "animation", "file_id": source["animation"]["file_id"]}
+        elif source.get("sticker") and (source["sticker"].get("is_animated") or source["sticker"].get("is_video")):
+            media = {"type": "sticker", "file_id": source["sticker"]["file_id"]}
+        if not media:
+            await send(chat_id, "That message is not a supported GIF or animated/video sticker. Reply to a GIF or animated sticker and try again."); return
+        settings = await group_settings(chat_id)
+        settings["motion_media"] = media
+        settings["motion_effects"] = True
+        await save_settings(chat_id, settings)
+        await send(chat_id, "✨ Animation saved and Motion Effects enabled. I'll use it for new-member welcomes and verification celebrations.")
+    elif command == "/clearmotion":
+        if chat.get("type") not in ("group", "supergroup"):
+            await send(chat_id, "Run /clearmotion inside your group."); return
+        member = await tg("getChatMember", {"chat_id": chat_id, "user_id": user_id})
+        if not member.get("ok") or member["result"].get("status") not in ("creator", "administrator"):
+            await send(chat_id, "Only group admins can remove the animation."); return
+        settings = await group_settings(chat_id)
+        settings.pop("motion_media", None)
+        await save_settings(chat_id, settings)
+        await send(chat_id, "🧹 Group animation removed. Your welcome message and verification remain active.")
     elif command == "/rules":
         settings = await group_settings(chat_id)
         rules = settings.get("rules_text", "Please be respectful. No spam, scams or harassment. Follow the group topic.")
@@ -522,12 +469,19 @@ async def handle_message(message):
         else: await send(chat_id, "⛔ This command is reserved for the bot owner.")
     elif command == "/stats":
         if not await user_is_owner(user_id): return
-        users = await count_keys("user:")
-        groups = await count_keys("group:")
-        subs = await count_keys("sub:")
+        users = await count_keys("user:"); groups = await count_keys("group:")
+        subs = await count_keys("sub:"); user_subs = await count_keys("user_sub:")
         payments = await count_keys("payment:")
-        active = sum(1 for x in subs if (x.get("value") or {}).get("active"))
-        await send(chat_id, f"📊 <b>BUSINESS STATISTICS</b>\n\n👤 Registered users: <b>{len(users)}</b>\n👥 Registered groups: <b>{len(groups)}</b>\n👑 Subscription records: <b>{len(subs)}</b>\n🟢 Active premium records: <b>{active}</b>\n💳 Payment records: <b>{len(payments)}</b>")
+        now = int(time.time())
+        active_group = sum(1 for x in subs if entitlement_active(x.get("value") or {}))
+        active_user = sum(1 for x in user_subs if entitlement_active(x.get("value") or {}))
+        stars = sum(int((x.get("value") or {}).get("total_amount", 0) or 0) for x in payments)
+        month_start = now - 30 * 86400
+        recent_payments = [x for x in payments if int((x.get("value") or {}).get("paid_at", 0) or 0) >= month_start]
+        new_users_30d = sum(1 for x in users if int((x.get("value") or {}).get("first_seen", 0) or 0) >= month_start)
+        new_groups_30d = sum(1 for x in groups if int((x.get("value") or {}).get("first_seen", 0) or 0) >= month_start)
+        recent_stars = sum(int((x.get("value") or {}).get("total_amount", 0) or 0) for x in recent_payments)
+        await send(chat_id, f"📊 <b>GROUPGUARD BUSINESS DASHBOARD</b>\n\n👤 Registered users: <b>{len(users)}</b>\n👥 Groups reached: <b>{len(groups)}</b>\n👑 Active group subscriptions: <b>{active_group}</b>\n🎁 Active user gifts: <b>{active_user}</b>\n\n💰 Lifetime Stars received: <b>{stars:,} XTR</b>\n📅 Last 30 days: <b>{recent_stars:,} XTR</b> ({len(recent_payments)} payments)\n📈 New users in 30 days: <b>{new_users_30d}</b>\n📈 New groups in 30 days: <b>{new_groups_30d}</b>\n🧾 Successful payments recorded: <b>{len(payments)}</b>\n\n<i>Gifted access is shown separately and is not counted as sales.</i>")
     elif command == "/users":
         if not await user_is_owner(user_id): return
         rows = await count_keys("user:")
@@ -544,42 +498,49 @@ async def handle_message(message):
         if not await user_is_owner(user_id): return
         if len(args) < 2:
             usage = "/giftpremium USER_ID DAYS" if command == "/giftpremium" else "/grantpremium GROUP_ID DAYS"
-            await send(chat_id, f"Usage: <code>{usage}</code>")
-            return
+            await send(chat_id, f"Usage: <code>{usage}</code>"); return
         try:
             target, days = int(args[0]), int(args[1])
-            if days < 1 or days > 3650:
-                await send(chat_id, "Choose a duration between 1 and 3650 days."); return
+            if days < 1 or days > 3650: raise ValueError("days out of range")
             key = user_sub_key(target) if command == "/giftpremium" else sub_key(target)
-            previous = await db_get(key, {})
-            base = max(int(previous.get("expires_at", 0) or 0), int(time.time())) if subscription_active(previous) else int(time.time())
-            expiry = base + days * 86400
-            await db_set(key, {"active": True, "plan": "gifted_user" if command == "/giftpremium" else "gifted_group",
-                "expires_at": expiry, "gifted_by": user_id, "granted_at": int(time.time())})
             kind = "user" if command == "/giftpremium" else "group"
-            await send(chat_id, f"🎁 Premium granted to {kind} <code>{target}</code> for {days} days.\nExpires: <b>{time.strftime('%Y-%m-%d', time.gmtime(expiry))} UTC</b>")
-            if command == "/giftpremium":
-                notice = await send(target, f"🎁 <b>YOU'VE RECEIVED GROUPGUARD PREMIUM!</b>\n\nYour personal Premium access is active for {days} days. Open /start to explore your benefits.")
-                if not notice.get("ok"):
-                    await send(chat_id, "⚠️ The gift is saved, but Telegram could not message this user. Ask them to open the bot and send /start.")
-        except (ValueError, TypeError):
-            await send(chat_id, "Please provide a valid numeric Telegram ID and number of days.")
-    elif command == "/revoke":
+            old = await db_get(key, {})
+            base = max(int(old.get("expires_at", 0) or 0), int(time.time()))
+            expiry = base + days * 86400
+            saved = await db_set(key, {"active": True, "plan": "gifted", "expires_at": expiry,
+                "gifted_by": user_id, "gifted_at": int(time.time()), "gift_type": kind})
+            if not saved:
+                await send(chat_id, "❌ Could not save the gift. Check the Supabase connection and try again."); return
+            await send(chat_id, f"🎁 <b>PREMIUM GIFT ACTIVATED</b>\n\nType: {kind.title()}\nID: <code>{target}</code>\nDuration added: {days} days\nExpiry: <b>{time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(expiry))}</b>")
+            if kind == "user":
+                await send(target, f"🎁 <b>YOU'VE RECEIVED GROUPGUARD PREMIUM!</b>\n\nYour personal Premium access is active until {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(expiry))}.")
+            else:
+                await send(target, f"🎁 <b>GROUPGUARD PREMIUM ACTIVATED FOR THIS GROUP!</b>\n\nAccess is active until {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(expiry))}.")
+        except Exception:
+            await send(chat_id, "Please provide a valid numeric Telegram ID and a duration from 1 to 3650 days.")
+    elif command == "/claimpremium":
+        if chat.get("type") not in ("group", "supergroup"):
+            await send(chat_id, "Run /claimpremium inside the group you want to cover."); return
+        actor = await tg("getChatMember", {"chat_id": chat_id, "user_id": user_id})
+        if not actor.get("ok") or actor["result"].get("status") not in ("creator", "administrator"):
+            await send(chat_id, "Only a group owner or administrator can claim a personal Premium gift for this group."); return
+        if not await is_user_premium(user_id):
+            await send(chat_id, "You do not have an active personal Premium gift. Ask the GROUPGUARD owner to gift you with /giftpremium USER_ID DAYS."); return
+        settings = await group_settings(chat_id)
+        settings["premium_sponsor_user_id"] = user_id
+        await save_settings(chat_id, settings)
+        await send(chat_id, "👑 <b>PERSONAL PREMIUM LINKED TO THIS GROUP</b>\n\nYour active personal gift now unlocks Premium features in this group while your gift remains active.")
+    elif command in ("/revokeuser", "/revokegroup"):
         if not await user_is_owner(user_id): return
         if not args:
-            await send(chat_id, "Usage: <code>/revoke CHAT_ID</code>")
-            return
-        if not args[0].lstrip("-").isdigit():
-            await send(chat_id, "Use a numeric ID."); return
-        off = {"active": False, "expires_at": int(time.time())}
-        target = int(args[0])
-        await db_set(sub_key(target) if target < 0 else user_sub_key(target), off)
-        await send(chat_id, "Premium access revoked.")
-    elif in_group and (command in COMMAND_FEATURE or command == "/setrules"):
-        parts = text.split(maxsplit=1)
-        anonymous = message.get("sender_chat", {}).get("id") == chat_id
-        await group_command(chat_id, user_id, command, parts[1].strip() if len(parts) > 1 else "", anonymous)
-    elif in_group:
+            await send(chat_id, f"Usage: <code>{command} ID</code>"); return
+        try:
+            target = int(args[0]); key = user_sub_key(target) if command == "/revokeuser" else sub_key(target)
+            await db_set(key, {"active": False, "expires_at": int(time.time()), "revoked_by": user_id, "revoked_at": int(time.time())})
+            await send(chat_id, f"✅ Premium access revoked for <code>{target}</code>.")
+        except Exception:
+            await send(chat_id, "Please provide a valid numeric Telegram ID.")
+    elif chat.get("type") in ("group", "supergroup"):
         await moderate_message(message)
 
 async def moderate_message(message):
@@ -587,22 +548,13 @@ async def moderate_message(message):
     user = message.get("from", {})
     chat_id, user_id = chat["id"], user.get("id")
     if not user_id or user.get("is_bot"): return
-    if message.get("sender_chat", {}).get("id") == chat_id: return
     settings = await group_settings(chat_id)
-    text = message.get("text", "") or message.get("caption", "") or ""
-    await count_stat(chat_id, settings, "messages")
-    if settings.get("auto_reply") and await is_premium(chat_id, settings.get("premium_owner_id")):
-        for trigger, answer in settings.get("auto_replies", {}).items():
-            if re.search(rf"(?<!\w){re.escape(trigger)}(?!\w)", text.lower()):
-                await send(chat_id, escape_html(answer), reply_parameters={"message_id": message["message_id"]})
-                break
     member = await tg("getChatMember", {"chat_id": chat_id, "user_id": user_id})
     if member.get("ok") and member["result"].get("status") in ("creator", "administrator"):
         return
     text = message.get("text", "") or message.get("caption", "") or ""
     if settings.get("link_filter") and re.search(r"(https?://|t\.me/|www\.)", text, re.I):
         await tg("deleteMessage", {"chat_id": chat_id, "message_id": message["message_id"]})
-        await count_stat(chat_id, settings, "removed")
         return
     if settings.get("antispam"):
         key = f"rate:{chat_id}:{user_id}"
@@ -613,14 +565,22 @@ async def moderate_message(message):
         await db_set(key, history[-10:])
         if len(history) >= 6:
             await tg("deleteMessage", {"chat_id": chat_id, "message_id": message["message_id"]})
-            if settings.get("auto_mute") and await is_premium(chat_id, settings.get("premium_owner_id")):
+            if settings.get("auto_mute") and await is_premium(chat_id):
                 await tg("restrictChatMember", {"chat_id": chat_id, "user_id": user_id,
                     "permissions": {"can_send_messages": False}, "until_date": now + 300})
             return
-    if settings.get("keyword_filter") and await is_premium(chat_id, settings.get("premium_owner_id")):
+    if settings.get("keyword_filter") and await is_premium(chat_id):
         words = settings.get("blocked_words", [])
         if any(w.lower() in text.lower() for w in words):
             await tg("deleteMessage", {"chat_id": chat_id, "message_id": message["message_id"]})
+
+async def send_motion(chat_id, settings):
+    if not settings.get("motion_effects") or not settings.get("motion_media"):
+        return
+    media = settings["motion_media"]
+    method = "sendAnimation" if media.get("type") == "animation" else "sendSticker"
+    field = "animation" if method == "sendAnimation" else "sticker"
+    await tg(method, {"chat_id": chat_id, field: media.get("file_id")})
 
 async def handle_new_members(message):
     chat = message["chat"]
@@ -631,28 +591,15 @@ async def handle_new_members(message):
         if member.get("is_bot") and member.get("username", "").lower() == BOT_USERNAME.lower():
             await send(chat["id"], "👑 <b>GROUPGUARD IS READY</b>\n\nThanks for adding me! Promote me to administrator, then a group admin can run /setup.")
             continue
-        if member.get("is_bot"): continue
-        await count_stat(chat["id"], settings, "joins")
-        premium = await is_premium(chat["id"], settings.get("premium_owner_id"))
-        if settings.get("raid_protection") and premium:
-            now = int(time.time())
-            joins = [t for t in await db_get(f"raid:{chat['id']}", []) if now - t < 60] + [now]
-            await db_set(f"raid:{chat['id']}", joins[-50:])
-            if len(joins) > 5:
-                await tg("restrictChatMember", {"chat_id": chat["id"], "user_id": member["id"],
-                    "permissions": {"can_send_messages": False}})
-                if len(joins) == 6:
-                    await send(chat["id"], "🚨 <b>Raid protection:</b> many joins at once. New members are muted; admins can unmute them.")
-                continue
-        verify = settings.get("verification", True)
-        if settings.get("welcome", True) or verify:
-            template = "👋 Welcome, {name}! Please read the group rules and enjoy your stay."
-            if premium and settings.get("custom_welcome"):
-                template = settings.get("welcome_text", template)
-            welcome = escape_html(template).replace("{name}", f"<b>{escape_html(member.get('first_name', 'there'))}</b>")
-            rows = [[btn("📖 Read group rules", "rules:show")]]
-            if verify: rows.append([btn("✅ Verify I'm human", f"verify:{member['id']}")])
-            await send(chat["id"], welcome, rows)
+        if settings.get("welcome", True):
+            name = escape_html(member.get("first_name", "there"))
+            welcome = settings.get("welcome_text", f"👋 Welcome, <b>{{name}}</b>! Please read the group rules and enjoy your stay.")
+            welcome = welcome.replace("{name}", name)
+            await send(chat["id"], welcome,
+                [[btn("📖 Read group rules", "rules:show")],
+                 [btn("✅ Verify I'm human", f"verify:{member['id']}")]] if settings.get("verification", True) else [[btn("📖 Group rules", "rules:show")]])
+            if await is_premium(chat["id"]):
+                await send_motion(chat["id"], settings)
         if settings.get("verification", True):
             # Verification is free. Restriction requires can_restrict_members permission.
             await tg("restrictChatMember", {"chat_id": chat["id"], "user_id": member["id"],
@@ -700,14 +647,10 @@ async def handle_callback(cb):
             await answer_callback(cb["id"], "This is a Premium feature. Open Premium Plans to upgrade.", True)
             await premium_menu(chat_id, message_id); return
         settings[feature] = not settings.get(feature, FREE_DEFAULTS.get(feature, False))
-        if feature in PREMIUM_FEATURES and settings[feature]:
-            settings["premium_owner_id"] = uid
         await save_settings(chat_id, settings)
-        note = f"{FEATURE_LABELS.get(feature, feature)} {'enabled' if settings[feature] else 'disabled'}"
-        if settings[feature] and feature in HINTS: note += f"\n{HINTS[feature]}"
-        await answer_callback(cb["id"], note, feature in HINTS and settings[feature])
+        await answer_callback(cb["id"], f"{FEATURE_LABELS.get(feature, feature)} {'enabled' if settings[feature] else 'disabled'}")
         # Re-render the category containing this feature
-        category = "protection" if feature in ("antispam","link_filter","auto_mute","keyword_filter","raid_protection") else "welcome" if feature in ("welcome","verification","custom_welcome","service_cleanup") else "tools" if feature in ("rules","scheduled_posts","auto_reply") else "analytics"
+        category = "protection" if feature in ("antispam","link_filter","auto_mute","keyword_filter","raid_protection") else "welcome" if feature in ("welcome","verification","custom_welcome","motion_effects","service_cleanup") else "tools" if feature in ("rules","scheduled_posts","auto_reply") else "analytics"
         title, rows = category_menu(category, settings)
         await edit(chat_id, message_id, title + "\n\nTap a setting to switch it on or off. 👇", rows)
     elif data.startswith("verify:"):
@@ -723,11 +666,14 @@ async def handle_callback(cb):
         await db_set(f"verify:{chat_id}:{uid}", {"verified": True, "at": int(time.time())})
         await answer_callback(cb["id"], "You're verified. Welcome to the group! 🎉")
         await tg("sendMessage", {"chat_id": chat_id, "text": f"✅ <a href='tg://user?id={uid}'>Member</a> verified. Welcome!", "parse_mode":"HTML"})
+        settings = await group_settings(chat_id)
+        if await is_premium(chat_id):
+            await send_motion(chat_id, settings)
     elif data == "rules:show":
         settings = await group_settings(chat_id)
         await send(chat_id, "📖 <b>GROUP RULES</b>\n\n" + escape_html(settings.get("rules_text", "Be respectful. No spam, scams or harassment.")))
     elif data == "rules:edit":
-        await send(chat_id, "To set your rules, send this in your group:\n<code>/setrules Your rules</code>")
+        await send(chat_id, "To customise rules, set <code>rules_text</code> in the group's settings record in the database. A guided editor will be added in the next iteration.")
     elif data.startswith("buy:"):
         plan = data.split(":")[1]
         if plan not in ("pro", "business"): return
@@ -739,34 +685,22 @@ async def handle_callback(cb):
             await answer_callback(cb["id"], "Only a group owner or administrator can purchase group Premium.", True)
             return
         stars = int(os.getenv("PRO_STARS" if plan == "pro" else "BUSINESS_STARS", "250" if plan == "pro" else "500"))
-        # Recurring Telegram Stars bot subscriptions must be exported as an
-        # invoice link with createInvoiceLink, not sent with sendInvoice.
-        invoice = await tg("createInvoiceLink", {
-            "title": f"GROUPGUARD {plan.title()} Monthly",
+        # Telegram Stars invoices are sent to the purchasing user's private chat.
+        # The group ID remains in the payload so payment activates the correct group.
+        result = await tg("sendInvoice", {
+            "chat_id": uid, "title": f"GROUPGUARD {plan.title()} Monthly",
             "description": f"30 days of GROUPGUARD {plan.title()} features for this group.",
             "payload": f"sub:{plan}:{chat_id}", "provider_token": "",
             "currency": "XTR", "prices": [{"label": f"{plan.title()} 30 days", "amount": stars}],
             "subscription_period": 2592000,
         })
-        if invoice.get("ok") and invoice.get("result"):
-            dm = await send(uid,
-                f"👑 <b>GROUPGUARD {plan.upper()} SUBSCRIPTION</b>\n\n"
-                f"Plan: <b>{plan.title()}</b>\nDuration: <b>30 days, recurring monthly</b>\n"
-                f"Price: <b>{stars} Telegram Stars</b>\n\n"
-                "Your purchase will activate Premium for the group you selected.",
-                [[btn("⭐ Continue to secure Stars checkout", url=invoice["result"])],
-                 [btn("💬 Support", url=SUPPORT_URL)]])
-            if dm.get("ok"):
-                await answer_callback(cb["id"], "I've sent your secure Stars checkout link privately. Open the bot chat.")
-            else:
-                await answer_callback(cb["id"], "Checkout link created, but I couldn't message you. Open the bot privately and send /start, then tap Subscribe again.", True)
+        if result.get("ok"):
+            await answer_callback(cb["id"], "Your Stars invoice has been sent to the bot's private chat.")
         else:
-            description = invoice.get("description", "Unknown Telegram error")
-            await answer_callback(cb["id"], f"Stars checkout link failed: {description[:130]}", True)
+            await answer_callback(cb["id"], "Please start @GroupGuardManagerBot privately first, then try again.", True)
     elif data == "premium:status":
         sub = await db_get(sub_key(chat_id), {})
-        if await is_premium(chat_id, uid):
-            if not subscription_active(sub): sub = await db_get(user_sub_key(uid), {})
+        if await is_premium(chat_id):
             expiry = sub.get("expires_at", 0)
             status = "Active" if not expiry else time.strftime("%Y-%m-%d", time.gmtime(expiry))
             await send(chat_id, f"👑 <b>PREMIUM ACTIVE</b>\nPlan: {escape_html(sub.get('plan','Premium'))}\nExpiry: {status}")
@@ -779,9 +713,12 @@ async def handle_callback(cb):
         action = data.split(":")[1]
         if action == "home": await owner_panel(chat_id, message_id)
         elif action == "stats":
-            users = await count_keys("user:"); groups = await count_keys("group:"); subs = await count_keys("sub:")
-            await edit(chat_id, message_id, f"📊 <b>OWNER STATISTICS</b>\n\nUsers: {len(users)}\nGroups: {len(groups)}\nSubscription records: {len(subs)}",
-                [[btn("⬅️ Owner panel", "admin:home")]])
+            users = await count_keys("user:"); groups = await count_keys("group:")
+            subs = await count_keys("sub:"); gifts = await count_keys("user_sub:"); payments = await count_keys("payment:")
+            active = sum(1 for x in subs if entitlement_active(x.get("value") or {}))
+            stars = sum(int((x.get("value") or {}).get("total_amount", 0) or 0) for x in payments)
+            await edit(chat_id, message_id, f"📊 <b>BUSINESS DASHBOARD</b>\n\n👤 Users reached: <b>{len(users)}</b>\n👥 Groups reached: <b>{len(groups)}</b>\n👑 Active paid/gifted groups: <b>{active}</b>\n🎁 User gift records: <b>{len(gifts)}</b>\n💰 Lifetime Stars: <b>{stars:,} XTR</b>\n🧾 Payment records: <b>{len(payments)}</b>",
+                [[btn("💰 Revenue details", "admin:subs")], [btn("⬅️ Owner panel", "admin:home")]])
         elif action == "broadcast": await send_broadcast_prompt(chat_id, uid)
         elif action == "broadcast_cancel":
             await db_set(pending_key(uid), {})
@@ -803,14 +740,18 @@ async def handle_callback(cb):
             await edit(chat_id, message_id, f"📣 <b>BROADCAST COMPLETE</b>\n\nDelivered: {ok}\nFailed: {fail}",
                 [[btn("⬅️ Owner panel", "admin:home")]])
         elif action == "gift":
-            await send(chat_id, "🎁 <b>GIFT PREMIUM</b>\n\nGift a person: <code>/giftpremium USER_ID DAYS</code>\nGift a group: add GROUPGUARD, then run <code>/groupid</code> and use <code>/grantpremium GROUP_ID DAYS</code>.")
+            await send(chat_id, "🎁 <b>PREMIUM GIFT MANAGER</b>\n\nGift a person: <code>/giftpremium USER_ID DAYS</code>\nActivate a group: <code>/grantpremium GROUP_ID DAYS</code>\nRevoke a person: <code>/revokeuser USER_ID</code>\nRevoke a group: <code>/revokegroup GROUP_ID</code>\n\nA gift adds time to any existing active gift rather than accidentally shortening it.")
         elif action == "directory":
             await send(chat_id, "Use /users and /groups to view registered accounts and groups.")
         elif action == "subs":
-            subs = await count_keys("sub:")
-            users_gifted = await count_keys("user_sub:")
             payments = await count_keys("payment:")
-            await send(chat_id, f"👑 <b>SUBSCRIPTION OVERVIEW</b>\n\nGroup subscriptions: <b>{len(subs)}</b>\nGifted user records: <b>{len(users_gifted)}</b>\nRecorded Stars payments: <b>{len(payments)}</b>")
+            total = sum(int((x.get("value") or {}).get("total_amount", 0) or 0) for x in payments)
+            lines = []
+            for row in sorted(payments, key=lambda x: int((x.get("value") or {}).get("paid_at", 0) or 0), reverse=True)[:12]:
+                v = row.get("value") or {}
+                stamp = time.strftime("%Y-%m-%d", time.gmtime(int(v.get("paid_at", 0) or 0)))
+                lines.append(f"• {stamp} — <b>{int(v.get('total_amount',0) or 0)} XTR</b> — {escape_html(v.get('plan','Premium'))}")
+            await send(chat_id, f"💰 <b>REVENUE & PAYMENT LEDGER</b>\n\nLifetime Stars: <b>{total:,} XTR</b>\nSuccessful payments: <b>{len(payments)}</b>\n\n" + ("\n".join(lines) if lines else "No successful payments recorded yet."))
         elif action == "setup":
             await set_profile()
             await send(chat_id, "✅ Bot name, descriptions and command menu have been refreshed. Set the profile photo in @BotFather.")
@@ -832,49 +773,31 @@ async def webhook(request: Request):
             else:
                 await handle_message(msg)
         elif "callback_query" in update:
-            cb = update["callback_query"]
-            await handle_callback(cb)
-            await answer_callback(cb["id"])  # stops the button spinner
-            await tap_effect(cb)
+            await handle_callback(update["callback_query"])
         elif "pre_checkout_query" in update:
-            query = update["pre_checkout_query"]
-            payload = query.get("invoice_payload", "")
-            parts = payload.split(":")
-            valid = len(parts) == 3 and parts[0] == "sub" and parts[1] in ("pro", "business")
-            try:
-                target_group = int(parts[2]) if valid else 0
-            except (ValueError, IndexError):
-                valid = False
-                target_group = 0
-            if valid:
-                expected = int(os.getenv("PRO_STARS" if parts[1] == "pro" else "BUSINESS_STARS", "250" if parts[1] == "pro" else "500"))
-                valid = query.get("currency") == "XTR" and int(query.get("total_amount", 0)) == expected
-            await tg("answerPreCheckoutQuery", {"pre_checkout_query_id": query["id"], "ok": bool(valid), **({} if valid else {"error_message": "This GROUPGUARD invoice is invalid or its price changed. Please create a new invoice."})})
-        # Successful Stars payments arrive as message.successful_payment.
+            await tg("answerPreCheckoutQuery", {"pre_checkout_query_id": update["pre_checkout_query"]["id"], "ok": True})
+        elif "message" in update and "successful_payment" in update["message"]:
+            pass
+        # Successful payments arrive as ordinary message updates.
         if "message" in update and "successful_payment" in update["message"]:
             payment = update["message"]["successful_payment"]
             payload = payment.get("invoice_payload", "")
             parts = payload.split(":")
-            if len(parts) == 3 and parts[0] == "sub":
+            charge_id = payment.get("telegram_payment_charge_id") or payment.get("provider_payment_charge_id") or f"{payload}:{payment.get('total_amount')}:{update['message'].get('date')}"
+            ledger_key = payment_key(charge_id)
+            if not await db_get(ledger_key, None) and len(parts) == 3 and parts[0] == "sub":
                 plan, target = parts[1], int(parts[2])
                 expiry = payment.get("subscription_expiration_date", int(time.time()) + 30*86400)
                 saved = await db_set(sub_key(target), {"active": True, "plan": plan,
-                    "expires_at": expiry, "telegram_payment_charge_id": payment.get("telegram_payment_charge_id"),
-                    "provider_payment_charge_id": payment.get("provider_payment_charge_id"),
-                    "is_recurring": payment.get("is_recurring", False),
-                    "last_payment_at": int(time.time()), "currency": payment.get("currency", "XTR"),
-                    "total_amount": payment.get("total_amount", 0)})
-                await db_set(f"payment:{payment.get('telegram_payment_charge_id', int(time.time()))}", {
-                    "user_id": update["message"].get("from", {}).get("id"), "group_id": target,
-                    "plan": plan, "currency": payment.get("currency", "XTR"),
-                    "total_amount": payment.get("total_amount", 0), "paid_at": int(time.time()),
-                    "telegram_payment_charge_id": payment.get("telegram_payment_charge_id")})
-                if not saved:
-                    log.critical("Payment received but subscription persistence failed for group %s", target)
-                    await send(OWNER_ID, f"🚨 Payment received but subscription save failed. Group: <code>{target}</code>. Check Supabase immediately.")
-                    return {"ok": True}
-                await send(update["message"]["chat"]["id"],
-                    f"🎉 <b>GROUPGUARD {plan.upper()} ACTIVATED!</b>\n\nYour group now has access to its premium features.")
+                    "expires_at": expiry, "telegram_payment_charge_id": charge_id,
+                    "is_recurring": payment.get("is_recurring", False), "last_paid_at": int(time.time())})
+                if saved:
+                    await db_set(ledger_key, {"charge_id": charge_id, "plan": plan, "target_group_id": target,
+                        "total_amount": int(payment.get("total_amount", 0) or 0), "currency": payment.get("currency", "XTR"),
+                        "paid_at": int(time.time()), "telegram_user_id": update["message"].get("from", {}).get("id"),
+                        "subscription_expiration_date": expiry})
+                    await send(update["message"]["chat"]["id"],
+                        f"🎉 <b>GROUPGUARD {plan.upper()} ACTIVATED!</b>\n\nYour group now has access to its Premium features.")
     except Exception:
         log.exception("Update handling failed")
     return {"ok": True}
@@ -887,3 +810,8 @@ async def root():
 async def health():
     return {"ok": True, "database_configured": bool(SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY),
             "owner_configured": OWNER_ID != 0, "bot_token_configured": bool(BOT_TOKEN)}
+
+@app.on_event("startup")
+async def startup():
+    if BOT_TOKEN:
+        await set_profile()
