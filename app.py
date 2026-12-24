@@ -92,8 +92,7 @@ async def tg(method: str, data: dict | None = None):
 async def db_get(key: str, default=None):
     if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY:
         return default
-    headers = {"apikey": SUPABASE_SERVICE_ROLE_KEY,
-               "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}"}
+    headers = {"apikey": SUPABASE_SERVICE_ROLE_KEY}
     try:
         async with httpx.AsyncClient(timeout=15) as client:
             r = await client.get(
@@ -114,7 +113,6 @@ async def db_set(key: str, value: Any):
         return False
     headers = {
         "apikey": SUPABASE_SERVICE_ROLE_KEY,
-        "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
         "Content-Type": "application/json",
         "Prefer": "resolution=merge-duplicates,return=minimal",
     }
@@ -343,8 +341,7 @@ async def owner_panel(chat_id, message_id=None):
 async def count_keys(prefix):
     # Supabase REST can return keys with a prefix. Used only for owner reports.
     if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY: return []
-    headers = {"apikey": SUPABASE_SERVICE_ROLE_KEY,
-               "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}"}
+    headers = {"apikey": SUPABASE_SERVICE_ROLE_KEY}
     try:
         async with httpx.AsyncClient(timeout=20) as client:
             r = await client.get(f"{SUPABASE_URL}/rest/v1/app_data",
