@@ -2,6 +2,7 @@ import os
 import json
 import time
 import logging
+import random
 import re
 from typing import Any
 from fastapi import FastAPI, Request, HTTPException
@@ -115,7 +116,7 @@ async def db_set(key: str, value: Any):
             r = await client.post(
                 f"{SUPABASE_URL}/rest/v1/app_data?on_conflict=key",
                 headers=headers,
-                json={"key": key, "value": value, "updated_at": "now()"},
+                json={"key": key, "value": value, "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())},
             )
             r.raise_for_status()
         return True
@@ -342,6 +343,86 @@ async def send_broadcast_prompt(chat_id, user_id):
     await db_set(pending_key(user_id), {"action": "broadcast", "created": int(time.time())})
     await send(chat_id, "📣 <b>BROADCAST COMPOSER</b>\n\nSend the announcement text now. I'll preview it before delivery.\n\nSend /cancel to stop.")
 
+HINTS = {"custom_welcome": "/setwelcome Hello {name}!", "keyword_filter": "/block word",
+         "auto_reply": "/reply price = Our price list is pinned", "scheduled_posts": "/schedule 60 Your message",
+         "advanced_analytics": "/analytics", "raid_protection": "Works automatically", "auto_mute": "Works with anti-spam"}
+COMMAND_FEATURE = {"/setwelcome": "custom_welcome", "/block": "keyword_filter", "/unblock": "keyword_filter",
+                   "/reply": "auto_reply", "/schedule": "scheduled_posts", "/analytics": "advanced_analytics"}
+
+async def tap_effect(cb):
+    # Every second button tap in private chat gets an animated effect
+    chat = cb.get("message", {}).get("chat", {})
+    if chat.get("type") != "private": return
+    key = f"clicks:{cb['from']['id']}"
+    count = (await db_get(key, {})).get("n", 0) + 1
+    await db_set(key, {"n": count})
+    if count % 2 == 0:
+        effect = random.choice(["5046509860389126442", "5104841245755180586", "5159385139981059251", "5107584321108051014"])
+        await send(chat["id"], "✨👑 <b>Premium experience</b>", message_effect_id=effect)
+
+async def group_command(chat_id, user_id, command, rest, anonymous):
+    member = {} if anonymous else await tg("getChatMember", {"chat_id": chat_id, "user_id": user_id})
+    if not anonymous and member.get("result", {}).get("status") not in ("creator", "administrator"):
+        await send(chat_id, "Only a group admin can use this command."); return
+    settings = await group_settings(chat_id)
+    if command == "/setrules":
+        if not rest: await send(chat_id, "Use: <code>/setrules Your rules</code>"); return
+        settings["rules_text"] = rest[:2000]
+        await save_settings(chat_id, settings)
+        await send(chat_id, "✅ Rules saved."); return
+    feature = COMMAND_FEATURE[command]
+    owner_id = None if anonymous else user_id
+    if not await is_premium(chat_id, owner_id):
+        owner_id = settings.get("premium_owner_id")
+        if not await is_premium(chat_id, owner_id):
+            await send(chat_id, "👑 This is a Premium feature. Use /premium to upgrade."); return
+    if owner_id: settings["premium_owner_id"] = owner_id
+    if command == "/analytics":
+        stats = await db_get(f"stats:{chat_id}", {})
+        settings["advanced_analytics"] = True
+        await save_settings(chat_id, settings)
+        await send(chat_id, f"📊 <b>GROUP ANALYTICS</b>\n\n💬 Messages: {stats.get('messages', 0)}\n👋 Joins: {stats.get('joins', 0)}\n"
+                            f"🛡️ Removed: {stats.get('removed', 0)}\n\nCounted while analytics is on."); return
+    if not rest:
+        await send(chat_id, f"Use: <code>{escape_html(HINTS[feature])}</code>"); return
+    if command == "/setwelcome":
+        settings["welcome_text"] = rest[:1000]; settings["welcome"] = True
+    elif command in ("/block", "/unblock"):
+        words = set(settings.get("blocked_words", []))
+        words.add(rest.lower()) if command == "/block" else words.discard(rest.lower())
+        settings["blocked_words"] = sorted(words)[:200]
+    elif command == "/reply":
+        trigger, _, answer = rest.partition("=")
+        if not trigger.strip() or not answer.strip():
+            await send(chat_id, f"Use: <code>{escape_html(HINTS[feature])}</code>"); return
+        replies = settings.get("auto_replies", {})
+        replies[trigger.strip().lower()] = answer.strip()[:1000]
+        settings["auto_replies"] = replies
+    elif command == "/schedule":
+        minutes, _, body = rest.partition(" ")
+        if not minutes.isdigit() or not body.strip():
+            await send(chat_id, f"Use: <code>{escape_html(HINTS[feature])}</code>"); return
+        posts = await db_get(f"posts:{chat_id}", [])
+        posts.append({"at": int(time.time()) + int(minutes) * 60, "text": body.strip()[:2000]})
+        await db_set(f"posts:{chat_id}", posts[-20:])
+    settings[feature] = True
+    await save_settings(chat_id, settings)
+    await send(chat_id, "✅ Saved and switched on.")
+
+async def post_due(chat_id):
+    # No timer on serverless hosting: due posts go out with the next group activity
+    posts = await db_get(f"posts:{chat_id}", [])
+    due = [p for p in posts if p["at"] <= time.time()]
+    if due:
+        await db_set(f"posts:{chat_id}", [p for p in posts if p not in due])
+        for p in due: await send(chat_id, "📌 " + escape_html(p["text"]))
+
+async def count_stat(chat_id, settings, name):
+    if settings.get("advanced_analytics") and await is_premium(chat_id, settings.get("premium_owner_id")):
+        stats = await db_get(f"stats:{chat_id}", {})
+        stats[name] = stats.get(name, 0) + 1
+        await db_set(f"stats:{chat_id}", stats)
+
 async def handle_message(message):
     chat = message.get("chat", {})
     user = message.get("from", {})
@@ -350,7 +431,10 @@ async def handle_message(message):
     text = message.get("text", "") or ""
     if user_id: await remember_user(user)
     if chat.get("type") in ("group", "supergroup"): await remember_group(chat)
+    in_group = chat.get("type") in ("group", "supergroup")
+    if in_group: await post_due(chat_id)
     if not text:
+        if in_group and not message.get("successful_payment"): await moderate_message(message)
         return
 
     pending = await db_get(pending_key(user_id), {}) if user_id else {}
@@ -485,9 +569,17 @@ async def handle_message(message):
         if not args:
             await send(chat_id, "Usage: <code>/revoke CHAT_ID</code>")
             return
-        await db_set(sub_key(int(args[0])), {"active": False, "expires_at": int(time.time())})
+        if not args[0].lstrip("-").isdigit():
+            await send(chat_id, "Use a numeric ID."); return
+        off = {"active": False, "expires_at": int(time.time())}
+        target = int(args[0])
+        await db_set(sub_key(target) if target < 0 else user_sub_key(target), off)
         await send(chat_id, "Premium access revoked.")
-    elif chat.get("type") in ("group", "supergroup"):
+    elif in_group and (command in COMMAND_FEATURE or command == "/setrules"):
+        parts = text.split(maxsplit=1)
+        anonymous = message.get("sender_chat", {}).get("id") == chat_id
+        await group_command(chat_id, user_id, command, parts[1].strip() if len(parts) > 1 else "", anonymous)
+    elif in_group:
         await moderate_message(message)
 
 async def moderate_message(message):
@@ -495,13 +587,22 @@ async def moderate_message(message):
     user = message.get("from", {})
     chat_id, user_id = chat["id"], user.get("id")
     if not user_id or user.get("is_bot"): return
+    if message.get("sender_chat", {}).get("id") == chat_id: return
     settings = await group_settings(chat_id)
+    text = message.get("text", "") or message.get("caption", "") or ""
+    await count_stat(chat_id, settings, "messages")
+    if settings.get("auto_reply") and await is_premium(chat_id, settings.get("premium_owner_id")):
+        for trigger, answer in settings.get("auto_replies", {}).items():
+            if re.search(rf"(?<!\w){re.escape(trigger)}(?!\w)", text.lower()):
+                await send(chat_id, escape_html(answer), reply_parameters={"message_id": message["message_id"]})
+                break
     member = await tg("getChatMember", {"chat_id": chat_id, "user_id": user_id})
     if member.get("ok") and member["result"].get("status") in ("creator", "administrator"):
         return
     text = message.get("text", "") or message.get("caption", "") or ""
     if settings.get("link_filter") and re.search(r"(https?://|t\.me/|www\.)", text, re.I):
         await tg("deleteMessage", {"chat_id": chat_id, "message_id": message["message_id"]})
+        await count_stat(chat_id, settings, "removed")
         return
     if settings.get("antispam"):
         key = f"rate:{chat_id}:{user_id}"
@@ -530,13 +631,28 @@ async def handle_new_members(message):
         if member.get("is_bot") and member.get("username", "").lower() == BOT_USERNAME.lower():
             await send(chat["id"], "👑 <b>GROUPGUARD IS READY</b>\n\nThanks for adding me! Promote me to administrator, then a group admin can run /setup.")
             continue
-        if settings.get("welcome", True):
-            name = escape_html(member.get("first_name", "there"))
-            welcome = settings.get("welcome_text", f"👋 Welcome, <b>{{name}}</b>! Please read the group rules and enjoy your stay.")
-            welcome = welcome.replace("{name}", name)
-            await send(chat["id"], welcome,
-                [[btn("📖 Read group rules", "rules:show")],
-                 [btn("✅ Verify I'm human", f"verify:{member['id']}")]] if settings.get("verification", True) else [[btn("📖 Group rules", "rules:show")]])
+        if member.get("is_bot"): continue
+        await count_stat(chat["id"], settings, "joins")
+        premium = await is_premium(chat["id"], settings.get("premium_owner_id"))
+        if settings.get("raid_protection") and premium:
+            now = int(time.time())
+            joins = [t for t in await db_get(f"raid:{chat['id']}", []) if now - t < 60] + [now]
+            await db_set(f"raid:{chat['id']}", joins[-50:])
+            if len(joins) > 5:
+                await tg("restrictChatMember", {"chat_id": chat["id"], "user_id": member["id"],
+                    "permissions": {"can_send_messages": False}})
+                if len(joins) == 6:
+                    await send(chat["id"], "🚨 <b>Raid protection:</b> many joins at once. New members are muted; admins can unmute them.")
+                continue
+        verify = settings.get("verification", True)
+        if settings.get("welcome", True) or verify:
+            template = "👋 Welcome, {name}! Please read the group rules and enjoy your stay."
+            if premium and settings.get("custom_welcome"):
+                template = settings.get("welcome_text", template)
+            welcome = escape_html(template).replace("{name}", f"<b>{escape_html(member.get('first_name', 'there'))}</b>")
+            rows = [[btn("📖 Read group rules", "rules:show")]]
+            if verify: rows.append([btn("✅ Verify I'm human", f"verify:{member['id']}")])
+            await send(chat["id"], welcome, rows)
         if settings.get("verification", True):
             # Verification is free. Restriction requires can_restrict_members permission.
             await tg("restrictChatMember", {"chat_id": chat["id"], "user_id": member["id"],
@@ -587,7 +703,9 @@ async def handle_callback(cb):
         if feature in PREMIUM_FEATURES and settings[feature]:
             settings["premium_owner_id"] = uid
         await save_settings(chat_id, settings)
-        await answer_callback(cb["id"], f"{FEATURE_LABELS.get(feature, feature)} {'enabled' if settings[feature] else 'disabled'}")
+        note = f"{FEATURE_LABELS.get(feature, feature)} {'enabled' if settings[feature] else 'disabled'}"
+        if settings[feature] and feature in HINTS: note += f"\n{HINTS[feature]}"
+        await answer_callback(cb["id"], note, feature in HINTS and settings[feature])
         # Re-render the category containing this feature
         category = "protection" if feature in ("antispam","link_filter","auto_mute","keyword_filter","raid_protection") else "welcome" if feature in ("welcome","verification","custom_welcome","service_cleanup") else "tools" if feature in ("rules","scheduled_posts","auto_reply") else "analytics"
         title, rows = category_menu(category, settings)
@@ -609,7 +727,7 @@ async def handle_callback(cb):
         settings = await group_settings(chat_id)
         await send(chat_id, "📖 <b>GROUP RULES</b>\n\n" + escape_html(settings.get("rules_text", "Be respectful. No spam, scams or harassment.")))
     elif data == "rules:edit":
-        await send(chat_id, "To customise rules, set <code>rules_text</code> in the group's settings record in the database. A guided editor will be added in the next iteration.")
+        await send(chat_id, "To set your rules, send this in your group:\n<code>/setrules Your rules</code>")
     elif data.startswith("buy:"):
         plan = data.split(":")[1]
         if plan not in ("pro", "business"): return
@@ -714,7 +832,10 @@ async def webhook(request: Request):
             else:
                 await handle_message(msg)
         elif "callback_query" in update:
-            await handle_callback(update["callback_query"])
+            cb = update["callback_query"]
+            await handle_callback(cb)
+            await answer_callback(cb["id"])  # stops the button spinner
+            await tap_effect(cb)
         elif "pre_checkout_query" in update:
             query = update["pre_checkout_query"]
             payload = query.get("invoice_payload", "")
@@ -766,8 +887,3 @@ async def root():
 async def health():
     return {"ok": True, "database_configured": bool(SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY),
             "owner_configured": OWNER_ID != 0, "bot_token_configured": bool(BOT_TOKEN)}
-
-@app.on_event("startup")
-async def startup():
-    if BOT_TOKEN:
-        await set_profile()
