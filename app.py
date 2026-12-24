@@ -621,20 +621,30 @@ async def handle_callback(cb):
             await answer_callback(cb["id"], "Only a group owner or administrator can purchase group Premium.", True)
             return
         stars = int(os.getenv("PRO_STARS" if plan == "pro" else "BUSINESS_STARS", "250" if plan == "pro" else "500"))
-        # Telegram Stars invoices are sent to the purchasing user's private chat.
-        # The group ID remains in the payload so payment activates the correct group.
-        result = await tg("sendInvoice", {
-            "chat_id": uid, "title": f"GROUPGUARD {plan.title()} Monthly",
+        # Recurring Telegram Stars bot subscriptions must be exported as an
+        # invoice link with createInvoiceLink, not sent with sendInvoice.
+        invoice = await tg("createInvoiceLink", {
+            "title": f"GROUPGUARD {plan.title()} Monthly",
             "description": f"30 days of GROUPGUARD {plan.title()} features for this group.",
             "payload": f"sub:{plan}:{chat_id}", "provider_token": "",
             "currency": "XTR", "prices": [{"label": f"{plan.title()} 30 days", "amount": stars}],
             "subscription_period": 2592000,
         })
-        if result.get("ok"):
-            await answer_callback(cb["id"], "Your Stars invoice has been sent to the bot's private chat.")
+        if invoice.get("ok") and invoice.get("result"):
+            dm = await send(uid,
+                f"👑 <b>GROUPGUARD {plan.upper()} SUBSCRIPTION</b>\n\n"
+                f"Plan: <b>{plan.title()}</b>\nDuration: <b>30 days, recurring monthly</b>\n"
+                f"Price: <b>{stars} Telegram Stars</b>\n\n"
+                "Your purchase will activate Premium for the group you selected.",
+                [[btn("⭐ Continue to secure Stars checkout", url=invoice["result"])],
+                 [btn("💬 Support", url=SUPPORT_URL)]])
+            if dm.get("ok"):
+                await answer_callback(cb["id"], "I've sent your secure Stars checkout link privately. Open the bot chat.")
+            else:
+                await answer_callback(cb["id"], "Checkout link created, but I couldn't message you. Open the bot privately and send /start, then tap Subscribe again.", True)
         else:
-            description = result.get("description", "Unknown Telegram error")
-            await answer_callback(cb["id"], f"Invoice failed: {description[:120]}. Open @GroupGuardManagerBot privately and send /start, then retry.", True)
+            description = invoice.get("description", "Unknown Telegram error")
+            await answer_callback(cb["id"], f"Stars checkout link failed: {description[:130]}", True)
     elif data == "premium:status":
         sub = await db_get(sub_key(chat_id), {})
         if await is_premium(chat_id, uid):
