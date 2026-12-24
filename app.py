@@ -3,6 +3,7 @@ import json
 import time
 import logging
 import re
+from datetime import datetime, timezone
 from typing import Any
 from fastapi import FastAPI, Request, HTTPException
 import httpx
@@ -14,7 +15,12 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 OWNER_ID = int(os.getenv("OWNER_ID", "0") or "0")
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").rstrip("/")
-SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+# Prefer the service-role key. SUPABASE_KEY is supported as a legacy alias,
+# but it must contain the service-role key (not the public anon key).
+SUPABASE_SERVICE_ROLE_KEY = (
+    os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+    or os.getenv("SUPABASE_KEY", "").strip()
+)
 BOT_USERNAME = os.getenv("BOT_USERNAME", "GroupGuardManagerBot").lstrip("@")
 BOT_NAME = "GROUPGUARD 👑 | Premium Manager"
 BOT_DESCRIPTION = (
@@ -117,12 +123,18 @@ async def db_set(key: str, value: Any):
             r = await client.post(
                 f"{SUPABASE_URL}/rest/v1/app_data?on_conflict=key",
                 headers=headers,
-                json={"key": key, "value": value, "updated_at": "now()"},
+                json={"key": key, "value": value, "updated_at": datetime.now(timezone.utc).isoformat()},
             )
-            r.raise_for_status()
+            if r.is_error:
+                # Supabase returns useful PostgREST codes (e.g. missing table,
+                # missing unique constraint, RLS/permission denied). Log them
+                # without ever logging the API key.
+                log.error("Supabase write failed for %s: HTTP %s: %s",
+                          key, r.status_code, r.text[:1200])
+                return False
         return True
     except Exception as e:
-        log.error("Database write failed for %s: %s", key, e)
+        log.exception("Database write failed for %s: %s", key, e)
         return False
 
 def user_key(user_id): return f"user:{user_id}"
@@ -398,6 +410,8 @@ async def handle_message(message):
         if not await is_premium(chat_id, user_id):
             await send(chat_id, "✨ <b>GROUPGUARD Motion Effects</b> is a Premium feature. Upgrade the group to use animated welcome and verification media.", [[btn("👑 View Premium", "menu:premium")]]); return
         settings = await group_settings(chat_id)
+        if await is_user_premium(user_id):
+            settings["premium_sponsor_user_id"] = user_id
         if args and args[0].lower() in ("on", "off"):
             settings["motion_effects"] = args[0].lower() == "on"
             await save_settings(chat_id, settings)
@@ -420,6 +434,8 @@ async def handle_message(message):
         if not media:
             await send(chat_id, "That message is not a supported GIF or animated/video sticker. Reply to a GIF or animated sticker and try again."); return
         settings = await group_settings(chat_id)
+        if await is_user_premium(user_id):
+            settings["premium_sponsor_user_id"] = user_id
         settings["motion_media"] = media
         settings["motion_effects"] = True
         await save_settings(chat_id, settings)
@@ -646,6 +662,10 @@ async def handle_callback(cb):
         if feature in PREMIUM_FEATURES and not await is_premium(chat_id, uid):
             await answer_callback(cb["id"], "This is a Premium feature. Open Premium Plans to upgrade.", True)
             await premium_menu(chat_id, message_id); return
+        # A personally gifted admin can sponsor the group so scheduled/automatic
+        # features continue to run when that admin is not online.
+        if feature in PREMIUM_FEATURES and await is_user_premium(uid):
+            settings["premium_sponsor_user_id"] = uid
         settings[feature] = not settings.get(feature, FREE_DEFAULTS.get(feature, False))
         await save_settings(chat_id, settings)
         await answer_callback(cb["id"], f"{FEATURE_LABELS.get(feature, feature)} {'enabled' if settings[feature] else 'disabled'}")
