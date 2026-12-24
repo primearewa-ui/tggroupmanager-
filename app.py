@@ -206,17 +206,35 @@ def btn(text, data=None, url=None):
     if url: return {"text": text, "url": url}
     return {"text": text, "callback_data": data}
 
+FIRE = "5104841245755180586"
+
+async def fire_turn(chat_id):
+    # True on every second message or tap in a private chat (effects don't work in groups)
+    if int(chat_id) <= 0: return False
+    key = f"fx:{chat_id}"
+    n = (await db_get(key, {})).get("n", 0) + 1
+    await db_set(key, {"n": n})
+    return n % 2 == 0
+
 async def send(chat_id, text, keyboard=None, **extra):
     payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML",
                "disable_web_page_preview": True}
     if keyboard: payload["reply_markup"] = inline(keyboard)
     payload.update(extra)
+    if await fire_turn(chat_id):
+        result = await tg("sendMessage", {**payload, "message_effect_id": FIRE})
+        if result.get("ok"): return result
     return await tg("sendMessage", payload)
 
 async def edit(chat_id, message_id, text, keyboard=None):
     payload = {"chat_id": chat_id, "message_id": message_id, "text": text,
                "parse_mode": "HTML", "disable_web_page_preview": True}
     if keyboard: payload["reply_markup"] = inline(keyboard)
+    if await fire_turn(chat_id):
+        # Effects only work on new messages, so send this screen as a new one
+        new = {k: v for k, v in payload.items() if k != "message_id"}
+        result = await tg("sendMessage", {**new, "message_effect_id": FIRE})
+        if result.get("ok"): return result
     return await tg("editMessageText", payload)
 
 async def answer_callback(callback_id, text=None, alert=False):
@@ -230,6 +248,7 @@ def main_menu(owner=False):
         [btn("⚙️ Group Tools", "menu:tools"), btn("📊 Analytics", "menu:analytics")],
         [btn("👑 Premium Plans", "menu:premium"), btn("🎨 Personalise", "menu:personalise")],
         [btn("📖 Help & Commands", "menu:help"), btn("💬 Support", url=SUPPORT_URL)],
+        [btn("🛡️ Shield Score ⚡", "shield:scan")],
     ]
     if owner:
         rows.append([btn("👑 Owner Control Center", "admin:home")])
@@ -367,6 +386,37 @@ async def send_broadcast_prompt(chat_id, user_id):
     await db_set(pending_key(user_id), {"action": "broadcast", "created": int(time.time())})
     await send(chat_id, "📣 <b>BROADCAST COMPOSER</b>\n\nSend the announcement text now. I'll preview it before delivery.\n\nSend /cancel to stop.")
 
+async def shield(chat_id, user_id, upgrade=False):
+    if int(chat_id) >= 0:
+        await send(chat_id, "🛡️ Add me to your group as admin, then send /shield there."); return
+    actor = await tg("getChatMember", {"chat_id": chat_id, "user_id": user_id})
+    if actor.get("result", {}).get("status") not in ("creator", "administrator"):
+        await send(chat_id, "Only a group admin can use Shield."); return
+    settings = await group_settings(chat_id)
+    premium = await is_premium(chat_id, user_id)
+    if upgrade:
+        if not premium:
+            await premium_menu(chat_id); return
+        for name in ("verification", "antispam", "link_filter", "auto_mute"):
+            settings[name] = True
+        # Lets a gifted admin's Premium cover this group during moderation
+        if await is_user_premium(user_id):
+            settings["premium_sponsor_user_id"] = user_id
+        await save_settings(chat_id, settings)
+    me = await tg("getMe")
+    rights = (await tg("getChatMember", {"chat_id": chat_id, "user_id": me["result"]["id"]})).get("result", {})
+    checks = [("Delete messages permission", rights.get("can_delete_messages")),
+              ("Restrict members permission", rights.get("can_restrict_members")),
+              ("Member verification", settings.get("verification")),
+              ("Anti-spam", settings.get("antispam")),
+              ("Link filter", settings.get("link_filter")),
+              ("Auto-mute spammers 👑", settings.get("auto_mute") and premium)]
+    score = round(100 * sum(bool(ok) for _, ok in checks) / len(checks))
+    bar = "🟩" * (score // 10) + "⬜" * (10 - score // 10)
+    lines = "\n".join(f"{'✅' if ok else '❌'} {name}" for name, ok in checks)
+    await send(chat_id, f"🛡️ <b>SHIELD SCORE: {score}/100</b>\n{bar}\n\n{lines}",
+               [[btn("⚡ Max Protection 👑", "shield:max")], [btn("🔄 Scan again", "shield:scan")]])
+
 async def handle_message(message):
     chat = message.get("chat", {})
     user = message.get("from", {})
@@ -404,6 +454,8 @@ async def handle_message(message):
             "Use /menu for feature categories, /premium for plans, /rules to view rules, and /id for chat ID.\n\n"
             "Free verification is included for every group. For help, contact support.",
             [[btn("💬 Support", url=SUPPORT_URL), btn("⬅️ Menu", "menu:home")]])
+    elif command == "/shield":
+        await shield(chat_id, user_id)
     elif command == "/premium":
         await premium_menu(chat_id)
     elif command == "/id":
@@ -701,6 +753,8 @@ async def handle_callback(cb):
         await send(chat_id, "📖 <b>GROUP RULES</b>\n\n" + escape_html(settings.get("rules_text", "Be respectful. No spam, scams or harassment.")))
     elif data == "rules:edit":
         await send(chat_id, "To customise rules, set <code>rules_text</code> in the group's settings record in the database. A guided editor will be added in the next iteration.")
+    elif data.startswith("shield:"):
+        await shield(chat_id, uid, data == "shield:max")
     elif data.startswith("buy:"):
         plan = data.split(":")[1]
         if plan not in ("pro", "business"): return
@@ -712,19 +766,25 @@ async def handle_callback(cb):
             await answer_callback(cb["id"], "Only a group owner or administrator can purchase group Premium.", True)
             return
         stars = int(os.getenv("PRO_STARS" if plan == "pro" else "BUSINESS_STARS", "250" if plan == "pro" else "500"))
-        # Telegram Stars invoices are sent to the purchasing user's private chat.
-        # The group ID remains in the payload so payment activates the correct group.
-        result = await tg("sendInvoice", {
-            "chat_id": uid, "title": f"GROUPGUARD {plan.title()} Monthly",
-            "description": f"30 days of GROUPGUARD {plan.title()} features for this group.",
-            "payload": f"sub:{plan}:{chat_id}", "provider_token": "",
-            "currency": "XTR", "prices": [{"label": f"{plan.title()} 30 days", "amount": stars}],
+        # Recurring Stars subscriptions must be created as an invoice link
+        result = await tg("createInvoiceLink", {
+            "title": f"GROUPGUARD {plan.title()}",
+            "description": f"Monthly {plan.title()} features for this group.",
+            "payload": f"sub:{plan}:{chat_id}", "currency": "XTR",
+            "prices": [{"label": f"{plan.title()} 30 days", "amount": stars}],
             "subscription_period": 2592000,
         })
-        if result.get("ok"):
-            await answer_callback(cb["id"], "Your Stars invoice has been sent to the bot's private chat.")
+        if not result.get("ok"):
+            reason = result.get("description", "unknown error")
+            await answer_callback(cb["id"], f"Checkout failed: {reason}", True)
+            return
+        text = f"👑 <b>GROUPGUARD {plan.upper()}</b>\n{stars} ⭐ every 30 days, until cancelled.\nActivates this group."
+        pay = [[btn(f"⭐ Pay {stars} Stars", url=result["result"])]]
+        if (await send(uid, text, pay)).get("ok"):
+            await answer_callback(cb["id"], "Checkout sent to your private chat with me.")
         else:
-            await answer_callback(cb["id"], "Please start @GroupGuardManagerBot privately first, then try again.", True)
+            await send(chat_id, text, pay)
+            await answer_callback(cb["id"])
     elif data == "premium:status":
         sub = await db_get(sub_key(chat_id), {})
         if await is_premium(chat_id):
