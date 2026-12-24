@@ -14,7 +14,7 @@ log = logging.getLogger("groupguard")
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 OWNER_ID = int(os.getenv("OWNER_ID", "0") or "0")
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
-SUPABASE_URL = os.getenv("SUPABASE_URL", "").rstrip("/")
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/").removesuffix("/rest/v1")
 # Prefer the service-role key. SUPABASE_KEY is supported as a legacy alias,
 # but it must contain the service-role key (not the public anon key).
 SUPABASE_SERVICE_ROLE_KEY = (
@@ -89,10 +89,19 @@ async def tg(method: str, data: dict | None = None):
             log.warning("Telegram %s failed: %s", method, result.get("description"))
         return result
 
+DB_ERROR = ""  # last database error, shown to the owner
+
+def db_headers(extra=None):
+    headers = {"apikey": SUPABASE_SERVICE_ROLE_KEY, **(extra or {})}
+    # Old-style (JWT) keys also need Authorization; new sb_secret_ keys must not use it
+    if SUPABASE_SERVICE_ROLE_KEY.startswith("eyJ"):
+        headers["Authorization"] = f"Bearer {SUPABASE_SERVICE_ROLE_KEY}"
+    return headers
+
 async def db_get(key: str, default=None):
     if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY:
         return default
-    headers = {"apikey": SUPABASE_SERVICE_ROLE_KEY}
+    headers = db_headers()
     try:
         async with httpx.AsyncClient(timeout=15) as client:
             r = await client.get(
@@ -108,14 +117,13 @@ async def db_get(key: str, default=None):
         return default
 
 async def db_set(key: str, value: Any):
+    global DB_ERROR
     if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY:
+        DB_ERROR = "SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY is missing in Vercel."
         log.error("Database is not configured; cannot persist %s", key)
         return False
-    headers = {
-        "apikey": SUPABASE_SERVICE_ROLE_KEY,
-        "Content-Type": "application/json",
-        "Prefer": "resolution=merge-duplicates,return=minimal",
-    }
+    headers = db_headers({"Content-Type": "application/json",
+                          "Prefer": "resolution=merge-duplicates,return=minimal"})
     try:
         async with httpx.AsyncClient(timeout=15) as client:
             r = await client.post(
@@ -129,10 +137,12 @@ async def db_set(key: str, value: Any):
                 # without ever logging the API key.
                 log.error("Supabase write failed for %s: HTTP %s: %s",
                           key, r.status_code, r.text[:1200])
+                DB_ERROR = f"HTTP {r.status_code}: {r.text[:300]}"
                 return False
         return True
     except Exception as e:
         log.exception("Database write failed for %s: %s", key, e)
+        DB_ERROR = f"Connection failed ({type(e).__name__}). Check SUPABASE_URL."
         return False
 
 def user_key(user_id): return f"user:{user_id}"
@@ -341,7 +351,7 @@ async def owner_panel(chat_id, message_id=None):
 async def count_keys(prefix):
     # Supabase REST can return keys with a prefix. Used only for owner reports.
     if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY: return []
-    headers = {"apikey": SUPABASE_SERVICE_ROLE_KEY}
+    headers = db_headers()
     try:
         async with httpx.AsyncClient(timeout=20) as client:
             r = await client.get(f"{SUPABASE_URL}/rest/v1/app_data",
@@ -523,7 +533,7 @@ async def handle_message(message):
             saved = await db_set(key, {"active": True, "plan": "gifted", "expires_at": expiry,
                 "gifted_by": user_id, "gifted_at": int(time.time()), "gift_type": kind})
             if not saved:
-                await send(chat_id, "❌ Could not save the gift. Check the Supabase connection and try again."); return
+                await send(chat_id, "❌ Could not save the gift. Check the Supabase connection and try again.\n\nReason: " + DB_ERROR.replace("&", "&amp;").replace("<", "&lt;")); return
             await send(chat_id, f"🎁 <b>PREMIUM GIFT ACTIVATED</b>\n\nType: {kind.title()}\nID: <code>{target}</code>\nDuration added: {days} days\nExpiry: <b>{time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(expiry))}</b>")
             if kind == "user":
                 await send(target, f"🎁 <b>YOU'VE RECEIVED GROUPGUARD PREMIUM!</b>\n\nYour personal Premium access is active until {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(expiry))}.")
